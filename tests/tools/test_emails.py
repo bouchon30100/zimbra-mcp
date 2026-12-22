@@ -6,12 +6,14 @@ from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
+from mcp.server.fastmcp import FastMCP
 
 from tests.conftest import capture_tools
 from zimbra_mcp.config import ZimbraConfig
 from zimbra_mcp.errors import ZimbraOperationError
 from zimbra_mcp.tools.emails import (
     Attachment,
+    ChatFile,
     _convert_iso_dates,
     _decode_attachments,
     _extract_address,
@@ -30,6 +32,7 @@ from zimbra_mcp.tools.emails import (
     _tag_names,
     register_email_tools,
 )
+from zimbra_mcp.uploads import UploadStore
 
 
 # --- Helper function tests ---
@@ -1318,3 +1321,83 @@ class TestHtmlToTextStructure:
         out = _html_to_text("<table><tr><td>Plan</td><td>Seats</td></tr><tr><td>SM</td><td>250</td></tr></table>")
         lines = [l.strip() for l in out.splitlines() if l.strip()]
         assert lines == ["Plan Seats", "SM 250"]
+
+
+class TestUploadTools:
+    @pytest.fixture
+    def setup(self, connected_client):
+        config = ZimbraConfig(
+            url="https://zimbra.test/service/soap", user="test@example.com", password="secret",
+            enable_send=True, upload_public_url="https://up.test/s", max_upload_bytes=1000,
+        )
+        store = UploadStore(config.max_upload_bytes)
+        connected_client.upload_attachment = MagicMock(return_value="aid-1")
+        connected_client.send_message = MagicMock(return_value={"m": {"id": "9"}})
+        mcp = FastMCP("test")
+        register_email_tools(mcp, connected_client, config, store)
+        tools = {t.name: t for t in mcp._tool_manager.list_tools()}
+        return connected_client, store, tools
+
+    def test_prepare_upload_send(self, setup):
+        client, store, tools = setup
+        prepared = tools["prepare_attachment_upload"].fn(filename="../a.pdf")
+        token = prepared["upload_url"].removeprefix("https://up.test/s/")
+        assert token != prepared["upload_id"]
+        store.receive(token, lambda: b"data")
+        result = tools["send_email_with_attachments"].fn(
+            ["x@x.test"], "S", [Attachment(upload_id=prepared["upload_id"])], body="B")
+        assert result["success"]
+        client.upload_attachment.assert_called_once_with(b"data", "a.pdf", "application/pdf")
+        assert client.send_message.call_args.kwargs["attachment_ids"] == ["aid-1"]
+        again = tools["send_email_with_attachments"].fn(
+            ["x@x.test"], "S", [Attachment(upload_id=prepared["upload_id"])])
+        assert "unknown or expired" in again["error"]
+        assert client.send_message.call_count == 1
+
+    def test_not_received_sends_nothing(self, setup):
+        client, _, tools = setup
+        upload_id = tools["prepare_attachment_upload"].fn()["upload_id"]
+        result = tools["send_email_with_attachments"].fn(["x@x.test"], "S", [Attachment(upload_id=upload_id)])
+        assert not result["success"] and "not been received" in result["error"]
+        client.send_message.assert_not_called()
+
+    def test_failed_send_keeps_the_file(self, setup):
+        client, store, tools = setup
+        upload = store.create("a.pdf")
+        store.receive(upload.token, lambda: b"data")
+        client.send_message.side_effect = ZimbraOperationError("down")
+        with pytest.raises(ZimbraOperationError):
+            tools["send_email_with_attachments"].fn(["x@x.test"], "S", [Attachment(upload_id=upload.upload_id)])
+        assert store.get(upload.upload_id).content == b"data"
+
+    def test_too_large(self, setup):
+        assert "too large" in setup[2]["prepare_attachment_upload"].fn(size=1001)["error"]
+
+    def test_content_and_upload_id(self, setup):
+        with pytest.raises(ValueError, match="not both"):
+            _decode_attachments([Attachment(content="ZGF0YQ==", upload_id="x")], 100, setup[1])
+
+    def test_upload_id_without_store(self):
+        with pytest.raises(ValueError, match="not enabled"):
+            _decode_attachments([Attachment(upload_id="x")], 100)
+
+    def test_import_chat_file(self, setup):
+        _, store, tools = setup
+        tool = tools["import_chat_file"]
+        assert tool.meta == {"openai/fileParams": ["file"]}
+        file = ChatFile(download_url="https://f.oaiusercontent.com/a", file_id="f1", file_name="a.pdf")
+        with patch("zimbra_mcp.tools.emails.download_host_file", return_value=b"data"):
+            result = tool.fn(file)
+        assert store.get(result["upload_id"]).filename == "a.pdf"
+
+    def test_refused_chat_file_frees_the_slot(self, setup):
+        _, store, tools = setup
+        result = tools["import_chat_file"].fn(ChatFile(download_url="https://evil.test/a", file_id="f1"))
+        assert "not allowed" in result["error"]
+        assert not store._uploads
+
+    def test_tools_are_absent_without_store(self, connected_client):
+        config = ZimbraConfig(url="https://z.test/soap", user="u", password="p", enable_send=True)
+        tools = capture_tools(register_email_tools, connected_client, config)
+        assert "send_email_with_attachments" in tools
+        assert "prepare_attachment_upload" not in tools and "import_chat_file" not in tools

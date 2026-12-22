@@ -42,7 +42,11 @@ ZIMBRA_ENABLE_SEND=false
 | `ZIMBRA_ENABLE_HARD_DELETE` | Allow permanent deletion of emails/contacts (`hard_delete=True`) | `false` |
 | `ZIMBRA_ENABLE_FILTERS` | Enable the filter write tools (`add_filter`, `move_filter`, `update_filter`, `delete_filter`, `add_filter_condition`, `remove_filter_condition`) | `false` |
 | `ZIMBRA_DOWNLOAD_DIR` | When set, the only directory `download_attachment` may write into | (unset) |
-| `ZIMBRA_MAX_ATTACHMENT_MB` | Maximum size of a downloaded attachment, and of all the attachments of a sent email | `50` |
+| `ZIMBRA_MAX_ATTACHMENT_MB` | Maximum size of a downloaded attachment | `50` |
+| `ZIMBRA_MAX_UPLOAD_MB` | Maximum size of an uploaded file, and of all the attachments of a sent email | `5` |
+| `ZIMBRA_UPLOAD_PUBLIC_URL` | Public URL of the upload server; enables `prepare_attachment_upload` and `import_chat_file` (requires `ZIMBRA_ENABLE_SEND=true`) | (unset) |
+| `ZIMBRA_UPLOAD_PORT` | Port the upload server listens on | `8097` |
+| `ZIMBRA_CHAT_FILE_HOSTS` | Domains `import_chat_file` may download from, comma-separated | `oaiusercontent.com` |
 | `ZIMBRA_ALLOW_INSECURE_HTTP` | Accept a plain `http://` `ZIMBRA_URL` (credentials sent unencrypted) | `false` |
 
 ## Usage
@@ -91,6 +95,8 @@ re-authenticate automatically.
 | `create_draft` | Create or update a draft (plain text or HTML), with optional reply (`r`), reply-all (`a`) or forward (`w`) support; a reply fills `to`, `cc` and `subject` from the original when omitted |
 | `send_email` | Send an email directly (opt-in, requires `ZIMBRA_ENABLE_SEND=true`) |
 | `send_email_with_attachments` | Same as `send_email`, plus files (opt-in, requires `ZIMBRA_ENABLE_SEND=true`) |
+| `prepare_attachment_upload` | Get a single-use link to upload a file to attach (requires `ZIMBRA_UPLOAD_PUBLIC_URL`) |
+| `import_chat_file` | Import a file of a ChatGPT conversation to attach (requires `ZIMBRA_UPLOAD_PUBLIC_URL`) |
 
 `search_emails` and `get_email` return `date` (milliseconds since the epoch) and `date_local`, the same
 moment in ISO 8601 with the offset of the account time zone (`zimbraPrefTimeZoneId`), e.g.
@@ -117,13 +123,31 @@ is generated from the HTML.
 
 | Field | Description |
 |-------|-------------|
-| `content` | Base64 content of the file |
+| `upload_id` | ID of an uploaded file (see below) |
+| `content` | Base64 content of the file, for very small files; give either `upload_id` or `content` |
 | `filename` | Name shown to the recipients |
 | `mimeType` | MIME type (optional, guessed from `filename`) |
 
 The files are uploaded to Zimbra (`/service/upload`), then attached to the message. All of them are
 checked first: if one is invalid, too large or refused by Zimbra, the email is not sent. Nothing is
 read from or written to the disk of the MCP server.
+
+##### Uploading files outside of the conversation
+
+A model has to write base64 content character by character, which is slow and can corrupt the file.
+When `ZIMBRA_UPLOAD_PUBLIC_URL` is set, the server also listens on `ZIMBRA_UPLOAD_PORT`:
+
+1. `prepare_attachment_upload` returns an `upload_id` and a single-use `upload_url`, valid for 15 minutes.
+2. The file is sent with `curl -T file "<upload_url>"`, or from the page that `upload_url` opens in a browser.
+3. `send_email_with_attachments` attaches the `upload_id`. The file is forgotten once the email is sent.
+
+In ChatGPT, `import_chat_file` replaces steps 1 and 2.
+
+The port serves plain HTTP: put it behind an HTTPS reverse proxy that forwards the last path segment
+(the token) and the query string, and set `ZIMBRA_UPLOAD_PUBLIC_URL` to the public address. Do not
+reuse a secret that also gives access to the MCP endpoint, since upload links appear in conversations.
+Uploads stay in memory (10 at most) and are lost when the server restarts. An upload link can neither
+read a file back nor send an email.
 
 #### Reply & Forward Drafts
 

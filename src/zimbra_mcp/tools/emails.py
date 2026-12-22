@@ -25,6 +25,7 @@ from zimbra_mcp.config import ZimbraConfig
 from zimbra_mcp.errors import ZimbraMCPError, ZimbraOperationError
 from zimbra_mcp.tools.calendar import _zone
 from zimbra_mcp.tools.tags import ZIMBRA_COLORS
+from zimbra_mcp.uploads import Upload, UploadError, UploadStore, download_host_file
 
 
 _DATE_OPERATORS = (
@@ -337,8 +338,14 @@ class Attachment(BaseModel):
     """Represents an attachment to be included in an email."""
 
     content: str = Field(
-        description="Required. The base64-encoded content of the attachment.",
+        default="",
+        description="The base64-encoded content of the attachment. Only for very small files, "
+        "otherwise use upload_id. Exactly one of content and upload_id is required.",
         json_schema_extra={"format": "byte"},
+    )
+    upload_id: str = Field(
+        default="",
+        description="ID of a file received through prepare_attachment_upload or import_chat_file.",
     )
     filename: str = Field(
         default="",
@@ -352,13 +359,28 @@ class Attachment(BaseModel):
     )
 
 
-def register_email_tools(mcp: FastMCP, client: ZimbraClient, config: ZimbraConfig | None = None) -> None:
+class ChatFile(BaseModel):
+    """File provided by the chat application."""
+
+    download_url: str
+    file_id: str
+    mime_type: str = ""
+    file_name: str = ""
+
+
+def register_email_tools(
+    mcp: FastMCP,
+    client: ZimbraClient,
+    config: ZimbraConfig | None = None,
+    uploads: UploadStore | None = None,
+) -> None:
     """Register email management tools.
 
     Args:
         mcp: FastMCP instance
         client: Zimbra client
         config: Optional config (used to gate send_email)
+        uploads: Optional store of the files received outside of the conversation
     """
     _zone_cache: list[ZoneInfo | None] = []
 
@@ -982,8 +1004,10 @@ def register_email_tools(mcp: FastMCP, client: ZimbraClient, config: ZimbraConfi
             Args:
                 to: List of primary recipients
                 subject: Email subject
-                attachments: Files to attach, each with its base64 content, filename and mimeType.
-                    Their combined size is limited by ZIMBRA_MAX_ATTACHMENT_MB and by the Zimbra server
+                attachments: Files to attach, each with the upload_id returned by
+                    prepare_attachment_upload or import_chat_file (preferred), or with its base64
+                    content for a very small file, plus filename and mimeType (optional with upload_id).
+                    Their combined size is limited by ZIMBRA_MAX_UPLOAD_MB and by the Zimbra server
                 body: Message body as plain text (optional when body_html is given)
                 cc: List of CC recipients (optional)
                 bcc: List of BCC recipients (optional)
@@ -997,7 +1021,7 @@ def register_email_tools(mcp: FastMCP, client: ZimbraClient, config: ZimbraConfi
                 Information about the sent email, with the name and size of each attachment
             """
             try:
-                files = _decode_attachments(attachments, config.max_attachment_bytes)
+                files = _decode_attachments(attachments, config.max_upload_bytes, uploads)
             except ValueError as e:
                 return {"success": False, "error": f"Email not sent: {e}"}
 
@@ -1016,6 +1040,9 @@ def register_email_tools(mcp: FastMCP, client: ZimbraClient, config: ZimbraConfi
                 attach_msg_id=attach_msg_id, draft_id=draft_id, body_html=full_html,
                 attachment_ids=attachment_ids,
             )
+            if uploads:
+                for attachment in attachments:
+                    uploads.discard(attachment.upload_id)
 
             msg = result.get("m", {})
             if isinstance(msg, list):
@@ -1036,10 +1063,119 @@ def register_email_tools(mcp: FastMCP, client: ZimbraClient, config: ZimbraConfi
             }
 
 
+        if uploads and config.upload_public_url:
+            _register_upload_tools(mcp, config, uploads)
+
+
+def _received(upload: Upload) -> dict[str, Any]:
+    return {
+        "success": True,
+        "upload_id": upload.upload_id,
+        "filename": upload.filename,
+        "size": upload.size,
+        "sha256": upload.sha256,
+    }
+
+
+def _register_upload_tools(mcp: FastMCP, config: ZimbraConfig, uploads: UploadStore) -> None:
+    @mcp.tool()
+    def prepare_attachment_upload(
+        filename: str | None = None,
+        size: int | None = None,
+        sha256: str | None = None,
+        mime_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Get a single-use link to upload a file, then attach it to an email. Sends nothing.
+
+        Use it for any file to attach, instead of writing its base64 content:
+        1. Call this tool, once per file.
+        2. If you can run commands, upload the file with upload_command. If you cannot, or if
+           the network refuses it, give upload_url to the user: it opens a page to pick the file.
+           Then wait until the user confirms.
+        3. Call send_email_with_attachments with the upload_id.
+
+        Only upload files the user explicitly asked to send.
+
+        Args:
+            filename: Name shown to the recipients. Omit it when the user picks the file (optional)
+            size: Exact size in bytes, checked on reception (optional)
+            sha256: SHA-256 of the file in hexadecimal, checked on reception (optional)
+            mime_type: MIME type, guessed from the file name when omitted (optional)
+
+        Returns:
+            upload_id, upload_url, upload_command, max_bytes and expires_in_seconds
+        """
+        try:
+            upload = uploads.create(_safe_filename(filename or ""), mime_type or "", size, sha256 or "")
+        except UploadError as e:
+            return {"success": False, "error": str(e)}
+        url = f"{config.upload_public_url}/{upload.token}"
+        return {
+            "success": True,
+            "upload_id": upload.upload_id,
+            "upload_url": url,
+            "upload_command": f'curl -sS -T "FILE_PATH" "{url}"',
+            "max_bytes": uploads.max_bytes,
+            "expires_in_seconds": int(uploads.ttl),
+        }
+
+    @mcp.tool(meta={"openai/fileParams": ["file"]})
+    def import_chat_file(file: ChatFile) -> dict[str, Any]:
+        """Import a file of a ChatGPT conversation, then attach it to an email. Sends nothing.
+
+        Only for ChatGPT, which fills in the file by itself. Other applications must use
+        prepare_attachment_upload. Only import files the user explicitly asked to send.
+
+        Args:
+            file: File of the conversation
+
+        Returns:
+            upload_id to pass to send_email_with_attachments, with the size and SHA-256 of the file
+        """
+        upload = None
+        try:
+            upload = uploads.create(_safe_filename(file.file_name), file.mime_type)
+            return _received(uploads.receive(upload.token, lambda: download_host_file(
+                file.download_url, config.chat_file_hosts, uploads.max_bytes, config.timeout,
+            )))
+        except UploadError as e:
+            if upload:
+                uploads.discard(upload.upload_id)
+            return {"success": False, "error": str(e)}
+
+
 _MIME_TYPE = re.compile(r"[A-Za-z0-9][\w.+-]*/[A-Za-z0-9][\w.+-]*", re.ASCII)
 
 
-def _decode_attachments(attachments: list[Attachment], max_bytes: int) -> list[tuple[bytes, str, str]]:
+def _attachment_content(attachment: Attachment, filename: str) -> bytes:
+    if attachment.content.startswith("sha256:"):
+        raise ValueError(f"{filename}: received a file reference instead of the file content")
+    encoded = "".join(attachment.content.split()).translate(str.maketrans("-_", "+/"))
+    try:
+        content = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError(f"{filename}: content is not valid base64")
+    if not content:
+        raise ValueError(f"{filename}: file is empty")
+    return content
+
+
+def _find_upload(attachment: Attachment, uploads: UploadStore | None) -> Upload | None:
+    if not attachment.upload_id:
+        return None
+    if attachment.content:
+        raise ValueError("give either content or upload_id, not both")
+    if uploads is None:
+        raise ValueError("uploads are not enabled on this server")
+    try:
+        return uploads.get(attachment.upload_id)
+    except UploadError as e:
+        raise ValueError(f"upload {attachment.upload_id}: {e}")
+
+
+def _decode_attachments(
+    attachments: list[Attachment], max_bytes: int, uploads: UploadStore | None = None,
+) -> list[tuple[bytes, str, str]]:
     """Decode and check attachments, all of them before anything is uploaded.
 
     Returns:
@@ -1054,20 +1190,15 @@ def _decode_attachments(attachments: list[Attachment], max_bytes: int) -> list[t
     files = []
     total = 0
     for i, attachment in enumerate(attachments, 1):
-        filename = _safe_filename(attachment.filename) or f"attachment-{i}"
-        if attachment.content.startswith("sha256:"):
-            raise ValueError(f"{filename}: received a file reference instead of the file content")
-        encoded = "".join(attachment.content.split()).translate(str.maketrans("-_", "+/"))
-        try:
-            content = base64.b64decode(encoded, validate=True)
-        except (binascii.Error, ValueError):
-            raise ValueError(f"{filename}: content is not valid base64")
-        if not content:
-            raise ValueError(f"{filename}: file is empty")
+        upload = _find_upload(attachment, uploads)
+        given_name = attachment.filename or (upload.filename if upload else "")
+        given_type = attachment.mimeType or (upload.mime_type if upload else "")
+        filename = _safe_filename(given_name) or f"attachment-{i}"
+        content = upload.content if upload else _attachment_content(attachment, filename)
         total += len(content)
         if total > max_bytes:
             raise ValueError(f"attachments too large, the limit is {max_bytes} bytes in total")
-        content_type = attachment.mimeType.split(";")[0].strip() or mimetypes.guess_type(filename)[0] or ""
+        content_type = given_type.split(";")[0].strip() or mimetypes.guess_type(filename)[0] or ""
         if not _MIME_TYPE.fullmatch(content_type):
             content_type = "application/octet-stream"
         files.append((content, filename, content_type))

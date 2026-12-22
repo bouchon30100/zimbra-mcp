@@ -17,9 +17,24 @@ from zimbra_mcp.tools import (
     register_filter_tools,
     register_tag_tools,
 )
+from zimbra_mcp.uploads import UploadServer, UploadStore
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+def start_uploads(config: ZimbraConfig) -> UploadServer | None:
+    """Start the upload server when sending is enabled and a public URL is configured."""
+    if not config.enable_send or not config.upload_public_url:
+        return None
+    try:
+        server = UploadServer(UploadStore(config.max_upload_bytes), config.upload_port)
+    except OSError as e:
+        logger.error(f"Uploads disabled, port {config.upload_port} is not available: {e}")
+        return None
+    server.start()
+    logger.info(f"Uploads enabled on port {config.upload_port}")
+    return server
 
 
 @asynccontextmanager
@@ -29,12 +44,14 @@ async def lifespan(mcp: FastMCP) -> AsyncIterator[dict]:
     Initializes the Zimbra connection at startup and closes it properly at shutdown.
     """
     logger.info("Starting Zimbra MCP server...")
+    upload_server = None
 
     try:
         config = ZimbraConfig.from_env()
         client = ZimbraClient(config)
 
-        register_email_tools(mcp, client, config)
+        upload_server = start_uploads(config)
+        register_email_tools(mcp, client, config, upload_server.store if upload_server else None)
         register_tag_tools(mcp, client)
         register_calendar_tools(mcp, client)
         register_contact_tools(mcp, client)
@@ -56,6 +73,9 @@ async def lifespan(mcp: FastMCP) -> AsyncIterator[dict]:
         logger.error(f"Error during initialization: {e}")
         raise
     finally:
+        if upload_server:
+            upload_server.shutdown()
+            upload_server.server_close()
         if "client" in locals():
             client.disconnect()
             logger.info("Disconnected from Zimbra")
