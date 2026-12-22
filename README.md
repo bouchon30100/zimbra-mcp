@@ -38,11 +38,11 @@ ZIMBRA_ENABLE_SEND=false
 | `ZIMBRA_USER` | Zimbra account email | (required) |
 | `ZIMBRA_PASSWORD` | Zimbra account password | (required) |
 | `ZIMBRA_TIMEOUT` | Request timeout in seconds (SOAP, auth and downloads) | `30` |
-| `ZIMBRA_ENABLE_SEND` | Enable `send_email` tool (`true`/`1`/`yes`) | `false` |
+| `ZIMBRA_ENABLE_SEND` | Enable the `send_email` and `send_email_with_attachments` tools (`true`/`1`/`yes`) | `false` |
 | `ZIMBRA_ENABLE_HARD_DELETE` | Allow permanent deletion of emails/contacts (`hard_delete=True`) | `false` |
 | `ZIMBRA_ENABLE_FILTERS` | Enable the filter write tools (`add_filter`, `move_filter`, `update_filter`, `delete_filter`, `add_filter_condition`, `remove_filter_condition`) | `false` |
 | `ZIMBRA_DOWNLOAD_DIR` | When set, the only directory `download_attachment` may write into | (unset) |
-| `ZIMBRA_MAX_ATTACHMENT_MB` | Maximum attachment size downloaded | `50` |
+| `ZIMBRA_MAX_ATTACHMENT_MB` | Maximum size of a downloaded attachment, and of all the attachments of a sent email | `50` |
 | `ZIMBRA_ALLOW_INSECURE_HTTP` | Accept a plain `http://` `ZIMBRA_URL` (credentials sent unencrypted) | `false` |
 
 ## Usage
@@ -90,6 +90,7 @@ re-authenticate automatically.
 | `delete_emails` | Delete emails (Trash by default; hard delete requires `ZIMBRA_ENABLE_HARD_DELETE=true`) |
 | `create_draft` | Create or update a draft (plain text or HTML), with optional reply (`r`), reply-all (`a`) or forward (`w`) support; a reply fills `to`, `cc` and `subject` from the original when omitted |
 | `send_email` | Send an email directly (opt-in, requires `ZIMBRA_ENABLE_SEND=true`) |
+| `send_email_with_attachments` | Same as `send_email`, plus files (opt-in, requires `ZIMBRA_ENABLE_SEND=true`) |
 
 `search_emails` and `get_email` return `date` (milliseconds since the epoch) and `date_local`, the same
 moment in ISO 8601 with the offset of the account time zone (`zimbraPrefTimeZoneId`), e.g.
@@ -109,6 +110,20 @@ is generated from the HTML.
   (the reply does not carry those parts); ordinary `https` images are kept.
 - **Update in place:** pass `draft_id` to `create_draft` to replace an existing draft's content
   instead of creating a new one.
+
+#### Attachments
+
+`send_email_with_attachments` takes the parameters of `send_email` and `attachments`, a list of:
+
+| Field | Description |
+|-------|-------------|
+| `content` | Base64 content of the file |
+| `filename` | Name shown to the recipients |
+| `mimeType` | MIME type (optional, guessed from `filename`) |
+
+The files are uploaded to Zimbra (`/service/upload`), then attached to the message. All of them are
+checked first: if one is invalid, too large or refused by Zimbra, the email is not sent. Nothing is
+read from or written to the disk of the MCP server.
 
 #### Reply & Forward Drafts
 
@@ -232,7 +247,7 @@ The Zimbra web client records no organizer on an event without attendees until i
 
 The content of emails is controlled by their senders. A malicious email can contain instructions aimed at the LLM (*prompt injection*), so the server limits what a manipulated model can do:
 
-- **No sending by default**: `send_email` only exists when `ZIMBRA_ENABLE_SEND=true`, and `create_event` only emails invitations when it is set. Drafts are always safe to create.
+- **No sending by default**: `send_email` and `send_email_with_attachments` only exist when `ZIMBRA_ENABLE_SEND=true`, and `create_event` only emails invitations when it is set. Drafts are always safe to create.
 - **No irreversible deletion by default**: `hard_delete=True` is refused unless `ZIMBRA_ENABLE_HARD_DELETE=true`; emails and contacts go to the Trash.
 - **No filter changes by default**: a filter acts on every future email, so the filter write tools only exist when `ZIMBRA_ENABLE_FILTERS=true`. They never discard, redirect or reply: "delete" means moving to the Trash.
 - **File writes**: `download_attachment` strips any path from the file name (`../../.bashrc` becomes `bashrc`), never overwrites an existing file and caps the size (`ZIMBRA_MAX_ATTACHMENT_MB`). Set `ZIMBRA_DOWNLOAD_DIR` to confine writes to a single directory.

@@ -1,5 +1,6 @@
 """Tests for email tools."""
 
+import base64
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
@@ -10,7 +11,9 @@ from tests.conftest import capture_tools
 from zimbra_mcp.config import ZimbraConfig
 from zimbra_mcp.errors import ZimbraOperationError
 from zimbra_mcp.tools.emails import (
+    Attachment,
     _convert_iso_dates,
+    _decode_attachments,
     _extract_address,
     _extract_addresses,
     _extract_parts,
@@ -955,6 +958,94 @@ class TestSendEmailToolRegistration:
         args, kwargs = connected_client.send_message.call_args
         assert "Hello" in args[2] and "<" not in args[2]
         assert kwargs["body_html"] == "<p>Hello <b>Bob</b></p>"
+
+
+def _attachment(data=b"data", **kwargs):
+    return Attachment(content=base64.b64encode(data).decode(), **kwargs)
+
+
+class TestDecodeAttachments:
+    def test_decodes_and_guesses_type(self):
+        assert _decode_attachments([_attachment(filename="a.pdf")], 100) == [(b"data", "a.pdf", "application/pdf")]
+
+    def test_given_type_wins(self):
+        assert _decode_attachments([_attachment(filename="a.pdf", mimeType="text/csv")], 100)[0][2] == "text/csv"
+
+    def test_type_parameters_are_dropped(self):
+        files = _decode_attachments([_attachment(mimeType="text/plain; charset=utf-8")], 100)
+        assert files[0][2] == "text/plain"
+
+    def test_header_injection_in_type_is_dropped(self):
+        files = _decode_attachments([_attachment(filename="a", mimeType="text/csv\r\nX-Evil: 1")], 100)
+        assert files[0][2] == "application/octet-stream"
+
+    def test_filename_is_sanitized(self):
+        names = [f[1] for f in _decode_attachments(
+            [_attachment(filename='../../a"b\r\n.txt'), _attachment()], 100,
+        )]
+        assert names == ["a_b__.txt", "attachment-2"]
+
+    def test_accepts_urlsafe_and_wrapped_base64(self):
+        data = bytes(range(256))
+        encoded = base64.urlsafe_b64encode(data).decode()
+        content = encoded[:76] + "\n" + encoded[76:]
+        assert _decode_attachments([Attachment(content=content)], 1000)[0][0] == data
+
+    @pytest.mark.parametrize("content, error", [
+        ("not base64!", "not valid base64"),
+        ("ZGF0YQ", "not valid base64"),
+        ("", "empty"),
+        ("sha256:" + "0" * 64 + ":/home/a.pdf", "file reference"),
+    ])
+    def test_invalid_content(self, content, error):
+        with pytest.raises(ValueError, match=error):
+            _decode_attachments([Attachment(content=content)], 100)
+
+    def test_limit_applies_to_the_total(self):
+        with pytest.raises(ValueError, match="too large"):
+            _decode_attachments([_attachment(), _attachment()], 7)
+
+    def test_no_attachment(self):
+        with pytest.raises(ValueError, match="no attachment"):
+            _decode_attachments([], 100)
+
+
+class TestSendEmailWithAttachments:
+    @pytest.fixture
+    def send(self, connected_client):
+        cfg = ZimbraConfig(url="https://z.test", user="u", password="p", enable_send=True)
+        connected_client.send_message = MagicMock(return_value={"m": {"id": "300"}})
+        connected_client.upload_attachment = MagicMock(side_effect=["aid1", "aid2"])
+        return capture_tools(register_email_tools, connected_client, cfg)["send_email_with_attachments"]
+
+    def test_not_registered_by_default(self, connected_client):
+        assert "send_email_with_attachments" not in capture_tools(register_email_tools, connected_client)
+
+    def test_uploads_then_sends(self, connected_client, send):
+        result = send(
+            to=["bob@test.com"], subject="Test", body="Hello",
+            attachments=[_attachment(filename="a.pdf"), _attachment(b"xy", filename="b.txt")],
+        )
+        assert connected_client.upload_attachment.call_args_list[0].args == (b"data", "a.pdf", "application/pdf")
+        assert connected_client.send_message.call_args.kwargs["attachment_ids"] == ["aid1", "aid2"]
+        assert result["success"] is True
+        assert result["message_id"] == "300"
+        assert [(a["filename"], a["size"]) for a in result["attachments"]] == [("a.pdf", 4), ("b.txt", 2)]
+
+    def test_invalid_attachment_sends_nothing(self, connected_client, send):
+        result = send(
+            to=["bob@test.com"], subject="Test",
+            attachments=[_attachment(), Attachment(content="???")],
+        )
+        assert result["success"] is False
+        connected_client.upload_attachment.assert_not_called()
+        connected_client.send_message.assert_not_called()
+
+    def test_refused_upload_sends_nothing(self, connected_client, send):
+        connected_client.upload_attachment.side_effect = ["aid1", ZimbraOperationError("refused")]
+        result = send(to=["bob@test.com"], subject="Test", attachments=[_attachment(), _attachment()])
+        assert result["success"] is False
+        connected_client.send_message.assert_not_called()
 
 
 class TestFormatDate:

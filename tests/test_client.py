@@ -864,3 +864,71 @@ class TestHtmlBodies:
         )
         mp = _get_request_params(connected_client)["m"]["mp"]
         assert mp["ct"] == "multipart/alternative"
+
+
+class TestUploadAttachment:
+    @staticmethod
+    def _upload(client, *texts, filename="report.pdf"):
+        cms = [_mock_urlopen_response(content=t.encode())[0] for t in texts]
+        with patch("zimbra_mcp.client._attachment_opener.open", side_effect=cms) as mock_open:
+            aid = client.upload_attachment(b"data", filename, "application/pdf")
+        return aid, [call.args[0] for call in mock_open.call_args_list]
+
+    def test_returns_upload_id(self, connected_client):
+        connected_client._token = "secret-token"
+        aid, (req,) = self._upload(connected_client, "200,'null','srv:abc'\n")
+        assert aid == "srv:abc"
+        assert req.full_url == "https://zimbra.test/service/upload?fmt=raw"
+        assert req.get_method() == "POST"
+        assert req.data == b"data"
+        assert req.get_header("Cookie") == "ZM_AUTH_TOKEN=secret-token"
+        assert req.get_header("Content-type") == "application/pdf"
+        assert req.get_header("Content-disposition") == 'attachment; filename="report.pdf"'
+
+    def test_accepts_unquoted_null_request_id(self, connected_client):
+        assert self._upload(connected_client, "200,null,'srv:abc'")[0] == "srv:abc"
+
+    def test_filename_is_entity_encoded(self, connected_client):
+        _, (req,) = self._upload(connected_client, "200,'null','a'", filename="\u00e9t\u00e9 & co.pdf")
+        assert req.get_header("Content-disposition") == 'attachment; filename="&#233;t&#233; &amp; co.pdf"'
+
+    def test_expired_session_reconnects_once(self, connected_client):
+        def fake_connect():
+            connected_client._token = "new-token"
+
+        with patch.object(connected_client, "connect", side_effect=fake_connect) as mock_connect:
+            aid, reqs = self._upload(connected_client, "401,'null'", "200,'null','b'")
+        assert aid == "b"
+        mock_connect.assert_called_once()
+        assert reqs[1].get_header("Cookie") == "ZM_AUTH_TOKEN=new-token"
+
+    @pytest.mark.parametrize("text, error", [
+        ("413,'null'", "larger"),
+        ("403,'null'", "file type refused"),
+        ("500,'null'", "status 500"),
+        ("200,'null'", "no upload ID"),
+        ("<html>login</html>", "unexpected response"),
+    ])
+    def test_errors(self, connected_client, text, error):
+        with pytest.raises(ZimbraOperationError, match=error):
+            self._upload(connected_client, text)
+
+    def test_http_error_status(self, connected_client):
+        import urllib.error
+
+        err = urllib.error.HTTPError("https://zimbra.test", 413, "Too large", {}, None)
+        with patch("zimbra_mcp.client._attachment_opener.open", side_effect=err):
+            with pytest.raises(ZimbraOperationError, match="larger"):
+                connected_client.upload_attachment(b"x", "a.pdf", "application/pdf")
+
+
+class TestSendWithAttachments:
+    def test_upload_ids(self, connected_client):
+        _setup_response(connected_client, _make_ok_response("SendMsgResponse", {"m": {"id": "64"}}))
+        connected_client.send_message(["bob@test.com"], "Hi", "Hi", attachment_ids=["a", "b"])
+        assert _get_request_params(connected_client)["m"]["attach"] == {"aid": "a,b"}
+
+    def test_upload_ids_with_original_message(self, connected_client):
+        _setup_response(connected_client, _make_ok_response("SendMsgResponse", {"m": {"id": "65"}}))
+        connected_client.send_message(["bob@test.com"], "Hi", "Hi", attach_msg_id="20", attachment_ids=["a"])
+        assert _get_request_params(connected_client)["m"]["attach"] == {"m": {"id": "20"}, "aid": "a"}

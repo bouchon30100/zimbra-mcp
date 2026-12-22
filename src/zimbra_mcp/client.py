@@ -1,5 +1,7 @@
 """Zimbra SOAP Client."""
 
+import html
+import re
 import urllib.error
 import urllib.request
 from typing import Any
@@ -24,6 +26,8 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 _attachment_opener = urllib.request.build_opener(_NoRedirectHandler)
+
+_UPLOAD_RESPONSE = re.compile(r"^\s*(\d{3})\s*,\s*(?:'[^']*'|null)\s*(?:,\s*'([^']+)')?")
 
 
 def _body_part(body: str, body_html: str | None) -> dict[str, Any]:
@@ -411,6 +415,7 @@ class ZimbraClient:
         attach_msg_id: str | None = None,
         draft_id: str | None = None,
         body_html: str | None = None,
+        attachment_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         """Send an email message.
 
@@ -425,6 +430,7 @@ class ZimbraClient:
             reply_type: "r" for reply, "w" for forward
             attach_msg_id: Message ID to attach as .eml (RFC 822)
             draft_id: Draft ID to send (marks draft as sent)
+            attachment_ids: Upload IDs returned by upload_attachment
 
         Returns:
             Information about the sent message
@@ -449,6 +455,8 @@ class ZimbraClient:
             params["m"]["rt"] = reply_type
         if attach_msg_id:
             params["m"]["attach"] = {"m": {"id": attach_msg_id}}
+        if attachment_ids:
+            params["m"].setdefault("attach", {})["aid"] = ",".join(attachment_ids)
         if draft_id:
             params["m"]["did"] = draft_id
         return self.request("SendMsgRequest", "urn:zimbraMail", params)
@@ -903,3 +911,64 @@ class ZimbraClient:
             raise
         except Exception as e:
             raise ZimbraOperationError(f"Failed to download attachment: {e}")
+
+    def upload_attachment(self, content: bytes, filename: str, content_type: str) -> str:
+        """Upload a file to Zimbra so that it can be attached to a message.
+
+        Args:
+            content: File content
+            filename: File name shown to the recipients
+            content_type: MIME type of the file
+
+        Returns:
+            Upload ID, to pass to send_message in attachment_ids
+        """
+        self._ensure_connected()
+
+        try:
+            return self._upload(content, filename, content_type)
+        except ZimbraAuthError:
+            self.connect()
+            return self._upload(content, filename, content_type)
+
+    def _upload(self, content: bytes, filename: str, content_type: str) -> str:
+        encoded_name = html.escape(filename).encode("ascii", "xmlcharrefreplace").decode("ascii")
+        req = urllib.request.Request(
+            f"{self.config.base_url}/service/upload?fmt=raw",
+            data=content,
+            method="POST",
+            headers={
+                "Cookie": f"ZM_AUTH_TOKEN={self._token}",
+                "Content-Type": content_type,
+                "Content-Disposition": f'attachment; filename="{encoded_name}"',
+            },
+        )
+
+        try:
+            with _attachment_opener.open(req, timeout=self.config.timeout) as response:
+                text = response.read(65536).decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            self._check_upload_status(e.code, filename)
+            raise ZimbraOperationError(f"Failed to upload {filename}: HTTP {e.code}")
+        except Exception as e:
+            raise ZimbraOperationError(f"Failed to upload {filename}: {e}")
+
+        match = _UPLOAD_RESPONSE.match(text)
+        if not match:
+            raise ZimbraOperationError(f"Failed to upload {filename}: unexpected response from Zimbra")
+        self._check_upload_status(int(match.group(1)), filename)
+        if not match.group(2):
+            raise ZimbraOperationError(f"Failed to upload {filename}: no upload ID returned")
+        return match.group(2)
+
+    def _check_upload_status(self, status: int, filename: str) -> None:
+        if status == 200:
+            return
+        if status == 401:
+            self._token = None
+            raise ZimbraAuthError("Zimbra session expired; re-authenticate")
+        reasons = {
+            403: "file type refused by the Zimbra server",
+            413: "file larger than the Zimbra server allows",
+        }
+        raise ZimbraOperationError(f"Failed to upload {filename}: {reasons.get(status, f'status {status}')}")
