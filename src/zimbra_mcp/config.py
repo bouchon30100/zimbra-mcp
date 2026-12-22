@@ -27,6 +27,11 @@ def _env_int(name: str, default: int) -> int:
     return value
 
 
+def _env_hosts(name: str, default: str) -> tuple[str, ...]:
+    hosts = (host.strip().lower().strip(".") for host in (os.getenv(name) or default).split(","))
+    return tuple(host for host in hosts if host)
+
+
 @dataclass
 class ZimbraConfig:
     """Configuration for Zimbra connection."""
@@ -41,6 +46,10 @@ class ZimbraConfig:
     download_dir: Path | None = None
     max_attachment_bytes: int = 50 * 1024 * 1024
     allow_insecure_http: bool = False
+    max_upload_bytes: int = 5 * 1024 * 1024
+    upload_public_url: str | None = field(default=None, repr=False)
+    upload_port: int = 8097
+    chat_file_hosts: tuple[str, ...] = ("oaiusercontent.com",)
 
     def __post_init__(self) -> None:
         parts = urlsplit(self.url)
@@ -53,6 +62,16 @@ class ZimbraConfig:
             )
         if self.download_dir is not None:
             self.download_dir = Path(self.download_dir).expanduser().resolve()
+        if self.upload_public_url:
+            self._check_upload_url()
+
+    def _check_upload_url(self) -> None:
+        parts = urlsplit(self.upload_public_url)
+        if parts.scheme not in ("https", "http") or not parts.netloc or parts.query or parts.fragment:
+            raise ValueError("ZIMBRA_UPLOAD_PUBLIC_URL must be an http(s) URL without query string")
+        if parts.scheme == "http" and not self.allow_insecure_http:
+            raise ValueError("ZIMBRA_UPLOAD_PUBLIC_URL must use https://")
+        self.upload_public_url = self.upload_public_url.rstrip("/")
 
     @property
     def base_url(self) -> str:
@@ -89,4 +108,8 @@ class ZimbraConfig:
             download_dir=Path(download_dir) if download_dir else None,
             max_attachment_bytes=_env_int("ZIMBRA_MAX_ATTACHMENT_MB", 50) * 1024 * 1024,
             allow_insecure_http=_env_flag("ZIMBRA_ALLOW_INSECURE_HTTP"),
+            max_upload_bytes=_env_int("ZIMBRA_MAX_UPLOAD_MB", 5) * 1024 * 1024,
+            upload_public_url=os.getenv("ZIMBRA_UPLOAD_PUBLIC_URL") or None,
+            upload_port=_env_int("ZIMBRA_UPLOAD_PORT", 8097),
+            chat_file_hosts=_env_hosts("ZIMBRA_CHAT_FILE_HOSTS", "oaiusercontent.com"),
         )
