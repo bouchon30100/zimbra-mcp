@@ -255,6 +255,123 @@ def _compose(
     return full_body, full_html, attach_msg_id, include_original
 
 
+def _prepare_send(
+    client: ZimbraClient,
+    to: list[str] | None,
+    subject: str | None,
+    body: str,
+    body_html: str | None,
+    cc: list[str] | None,
+    bcc: list[str] | None,
+    orig_msg_id: str | None,
+    reply_type: str | None,
+    include_original: str | None,
+    draft_id: str | None,
+) -> dict[str, Any]:
+    """Build the send_message arguments, starting from the draft when draft_id is given.
+
+    Without a new body, the draft is sent as saved: its text, HTML, attachments and link to the
+    original. Recipients and subject left out are taken from the draft.
+
+    Raises:
+        ValueError: If the draft cannot be read or has no content, or to/subject are missing
+    """
+    draft = _load_draft(client, draft_id) if draft_id else {}
+    to = draft.get("to") if to is None else to
+    cc = draft.get("cc") or None if cc is None else cc
+    bcc = draft.get("bcc") or None if bcc is None else bcc
+    subject = draft.get("subject") if subject is None else subject
+    if not to:
+        raise ValueError("to is required unless the draft has recipients")
+    if subject is None:
+        raise ValueError("subject is required unless sending a draft")
+
+    if draft and not body.strip() and not body_html:
+        full_body, full_html = draft["body"], draft["body_html"]
+        if not full_body.strip() and full_html:
+            full_body = _html_to_text(full_html)
+        if not full_body.strip() and not draft["parts"]:
+            raise ValueError(f"draft {draft_id} has no content")
+        orig_msg_id = orig_msg_id or draft["orig_msg_id"]
+        reply_type = reply_type or draft["reply_type"]
+        attach_msg_id = None
+    else:
+        full_body, full_html, attach_msg_id, _ = _compose(
+            client, body, body_html, orig_msg_id, reply_type, include_original,
+        )
+
+    return {
+        "to": to,
+        "subject": subject,
+        "body": full_body,
+        "cc": cc,
+        "bcc": bcc,
+        "orig_msg_id": orig_msg_id,
+        "reply_type": reply_type,
+        "attach_msg_id": attach_msg_id,
+        "draft_id": draft_id,
+        "body_html": full_html,
+        "draft_parts": draft.get("parts") or None,
+        "in_reply_to": draft.get("in_reply_to"),
+    }
+
+
+def _load_draft(client: ZimbraClient, draft_id: str) -> dict[str, Any]:
+    """Read a draft: recipients, subject, bodies, attached parts and link to the original.
+
+    Raises:
+        ValueError: If the message cannot be read or is not a draft
+    """
+    try:
+        msg = client.get_draft(draft_id).get("m", {})
+    except ZimbraMCPError as e:
+        raise ValueError(f"draft {draft_id} could not be read: {e}") from e
+    if isinstance(msg, list):
+        msg = msg[0] if msg else {}
+    if not msg:
+        raise ValueError(f"draft {draft_id} not found")
+    if "d" not in msg.get("f", ""):
+        raise ValueError(f"message {draft_id} is not a draft")
+
+    addresses = msg.get("e", [])
+    if not isinstance(addresses, list):
+        addresses = [addresses]
+    texts: dict[str, str] = {}
+    parts: list[str] = []
+    _draft_parts(msg.get("mp", []), texts, parts)
+    return {
+        "to": [a["a"] for a in addresses if a.get("t") == "t" and a.get("a")],
+        "cc": [a["a"] for a in addresses if a.get("t") == "c" and a.get("a")],
+        "bcc": [a["a"] for a in addresses if a.get("t") == "b" and a.get("a")],
+        "subject": msg.get("su"),
+        "body": texts.get("text/plain", ""),
+        "body_html": texts.get("text/html") or None,
+        "parts": parts,
+        "orig_msg_id": msg.get("origid"),
+        "reply_type": msg.get("rt"),
+        "in_reply_to": msg.get("irt"),
+    }
+
+
+def _draft_parts(parts: list[dict] | dict, texts: dict[str, str], attached: list[str]) -> None:
+    """Collect the first text/plain and text/html bodies and the IDs of the other parts to attach."""
+    if not isinstance(parts, list):
+        parts = [parts]
+    for part in parts:
+        if part.get("filename") or part.get("cd") == "attachment" or part.get("ci"):
+            if part.get("part"):
+                attached.append(part["part"])
+            continue
+        if "mp" in part:
+            _draft_parts(part["mp"], texts, attached)
+            continue
+        content_type = part.get("ct", "")
+        if content_type in ("text/plain", "text/html"):
+            texts.setdefault(content_type, part.get("content", ""))
+        elif part.get("part"):
+            attached.append(part["part"])
+
+
 def _prepare_body_with_original(
     client: ZimbraClient,
     body: str,
@@ -917,8 +1034,8 @@ def register_email_tools(
     if config and config.enable_send:
         @mcp.tool()
         def send_email(
-            to: list[str],
-            subject: str,
+            to: list[str] | None = None,
+            subject: str | None = None,
             body: str = "",
             cc: list[str] | None = None,
             bcc: list[str] | None = None,
@@ -936,10 +1053,15 @@ def register_email_tools(
             Use "attachment" to attach it as .eml instead, or "none" to
             explicitly exclude it.
 
+            To send a saved draft, pass draft_id alone: the draft is sent as saved (body,
+            formatting, attachments, quoted original) and then removed from Drafts. to, cc, bcc
+            and subject default to the draft's; body or body_html replace its text. Nothing is
+            sent and the draft is kept when it cannot be read or has no content.
+
             Args:
-                to: List of primary recipients
-                subject: Email subject
-                body: Message body as plain text (optional when body_html is given)
+                to: List of primary recipients (optional with draft_id)
+                subject: Email subject (optional with draft_id)
+                body: Message body as plain text (optional when body_html or draft_id is given)
                 cc: List of CC recipients (optional)
                 bcc: List of BCC recipients (optional)
                 orig_msg_id: ID of the original message when replying or forwarding (optional)
@@ -951,35 +1073,36 @@ def register_email_tools(
             Returns:
                 Information about the sent email
             """
-            full_body, full_html, attach_msg_id, include_original = _compose(
-                client, body, body_html, orig_msg_id, reply_type, include_original,
-            )
+            try:
+                send = _prepare_send(
+                    client, to, subject, body, body_html, cc, bcc,
+                    orig_msg_id, reply_type, include_original, draft_id,
+                )
+            except ValueError as e:
+                return {"success": False, "error": f"Email not sent: {e}"}
 
-            result = client.send_message(
-                to, subject, full_body, cc=cc, bcc=bcc,
-                orig_msg_id=orig_msg_id, reply_type=reply_type,
-                attach_msg_id=attach_msg_id, draft_id=draft_id, body_html=full_html,
-            )
+            result = client.send_message(**send)
 
             msg = result.get("m", {})
             if isinstance(msg, list):
                 msg = msg[0] if msg else {}
 
+            full_body = send["body"]
             return {
                 "success": True,
                 "message_id": msg.get("id"),
-                "to": to,
-                "cc": cc,
-                "bcc": bcc,
-                "subject": subject,
+                "to": send["to"],
+                "cc": send["cc"],
+                "bcc": send["bcc"],
+                "subject": send["subject"],
                 "body_preview": full_body[:200] + "..." if len(full_body) > 200 else full_body,
             }
 
         @mcp.tool()
         def send_email_with_attachments(
-            to: list[str],
-            subject: str,
-            attachments: list[Attachment],
+            to: list[str] | None = None,
+            subject: str | None = None,
+            attachments: list[Attachment] | None = None,
             body: str = "",
             cc: list[str] | None = None,
             bcc: list[str] | None = None,
@@ -1001,9 +1124,11 @@ def register_email_tools(
             Use "attachment" to attach it as .eml instead, or "none" to
             explicitly exclude it.
 
+            With draft_id, the draft is sent as saved (see send_email) with these files added.
+
             Args:
-                to: List of primary recipients
-                subject: Email subject
+                to: List of primary recipients (optional with draft_id)
+                subject: Email subject (optional with draft_id)
                 attachments: Files to attach, each with the upload_id returned by
                     prepare_attachment_upload or import_chat_file (preferred), or with its base64
                     content for a very small file, plus filename and mimeType (optional with upload_id).
@@ -1021,40 +1146,36 @@ def register_email_tools(
                 Information about the sent email, with the name and size of each attachment
             """
             try:
-                files = _decode_attachments(attachments, config.max_upload_bytes, uploads)
+                files = _decode_attachments(attachments or [], config.max_upload_bytes, uploads)
+                send = _prepare_send(
+                    client, to, subject, body, body_html, cc, bcc,
+                    orig_msg_id, reply_type, include_original, draft_id,
+                )
             except ValueError as e:
                 return {"success": False, "error": f"Email not sent: {e}"}
-
-            full_body, full_html, attach_msg_id, include_original = _compose(
-                client, body, body_html, orig_msg_id, reply_type, include_original,
-            )
 
             try:
                 attachment_ids = [client.upload_attachment(*file) for file in files]
             except ZimbraOperationError as e:
                 return {"success": False, "error": f"Email not sent: {e}"}
 
-            result = client.send_message(
-                to, subject, full_body, cc=cc, bcc=bcc,
-                orig_msg_id=orig_msg_id, reply_type=reply_type,
-                attach_msg_id=attach_msg_id, draft_id=draft_id, body_html=full_html,
-                attachment_ids=attachment_ids,
-            )
+            result = client.send_message(**send, attachment_ids=attachment_ids)
             if uploads:
-                for attachment in attachments:
+                for attachment in attachments or []:
                     uploads.discard(attachment.upload_id)
 
             msg = result.get("m", {})
             if isinstance(msg, list):
                 msg = msg[0] if msg else {}
 
+            full_body = send["body"]
             return {
                 "success": True,
                 "message_id": msg.get("id"),
-                "to": to,
-                "cc": cc,
-                "bcc": bcc,
-                "subject": subject,
+                "to": send["to"],
+                "cc": send["cc"],
+                "bcc": send["bcc"],
+                "subject": send["subject"],
                 "attachments": [
                     {"filename": name, "content_type": content_type, "size": len(content)}
                     for content, name, content_type in files

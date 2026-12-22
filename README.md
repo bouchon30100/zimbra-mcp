@@ -93,7 +93,7 @@ re-authenticate automatically.
 | `flag_emails` | Flag emails or remove their flag |
 | `delete_emails` | Delete emails (Trash by default; hard delete requires `ZIMBRA_ENABLE_HARD_DELETE=true`) |
 | `create_draft` | Create or update a draft (plain text or HTML), with optional reply (`r`), reply-all (`a`) or forward (`w`) support; a reply fills `to`, `cc` and `subject` from the original when omitted |
-| `send_email` | Send an email directly (opt-in, requires `ZIMBRA_ENABLE_SEND=true`) |
+| `send_email` | Send an email directly, or a saved draft as it is with `draft_id` (opt-in, requires `ZIMBRA_ENABLE_SEND=true`) |
 | `send_email_with_attachments` | Same as `send_email`, plus files (opt-in, requires `ZIMBRA_ENABLE_SEND=true`) |
 | `prepare_attachment_upload` | Get a single-use link to upload a file to attach (requires `ZIMBRA_UPLOAD_PUBLIC_URL`) |
 | `import_chat_file` | Import a file of a ChatGPT conversation to attach (requires `ZIMBRA_UPLOAD_PUBLIC_URL`) |
@@ -116,6 +116,15 @@ is generated from the HTML.
   (the reply does not carry those parts); ordinary `https` images are kept.
 - **Update in place:** pass `draft_id` to `create_draft` to replace an existing draft's content
   instead of creating a new one.
+
+#### Sending a draft
+
+`send_email(draft_id="456")` sends a saved draft as it is: text and HTML bodies, attachments,
+inline images and the link to the original message of a reply or forward. `to`, `cc`, `bcc` and
+`subject` default to the draft's and can be overridden; `body` or `body_html` replace its text but
+keep its attachments. Zimbra removes the draft once the message is sent. If the draft cannot be read,
+is not a draft or has no content, nothing is sent, the draft is kept and the tool returns an error.
+`send_email_with_attachments` accepts `draft_id` the same way and adds its files to the draft's.
 
 #### Attachments
 
@@ -359,7 +368,7 @@ zimbra-mcp/
 ## Contributing
 
 See [AGENTS.md](AGENTS.md) for the conventions to follow, whether you write the code yourself or
-with an AI assistant. Pull requests target the `develop` branch.
+with an AI assistant. Pull requests target the `main` branch.
 
 ## Acknowledgements
 

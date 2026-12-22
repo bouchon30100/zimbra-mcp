@@ -239,6 +239,18 @@ class ZimbraClient:
         }
         return self.request("GetMsgRequest", "urn:zimbraMail", params)
 
+    def get_draft(self, draft_id: str) -> dict[str, Any]:
+        """Retrieve a draft with its full HTML, image sources left untouched.
+
+        Args:
+            draft_id: Draft message ID
+
+        Returns:
+            Draft details
+        """
+        params = {"m": {"id": draft_id, "html": 1, "neuter": 0}}
+        return self.request("GetMsgRequest", "urn:zimbraMail", params)
+
     def get_folder(self, folder_path: str = "/", traverse_mountpoints: bool = False) -> dict[str, Any]:
         """Retrieve a folder and its subfolders.
 
@@ -416,6 +428,8 @@ class ZimbraClient:
         draft_id: str | None = None,
         body_html: str | None = None,
         attachment_ids: list[str] | None = None,
+        draft_parts: list[str] | None = None,
+        in_reply_to: str | None = None,
     ) -> dict[str, Any]:
         """Send an email message.
 
@@ -429,8 +443,10 @@ class ZimbraClient:
             orig_msg_id: Original message ID (for reply/forward)
             reply_type: "r" for reply, "w" for forward
             attach_msg_id: Message ID to attach as .eml (RFC 822)
-            draft_id: Draft ID to send (marks draft as sent)
+            draft_id: Draft ID to delete once the message is sent
             attachment_ids: Upload IDs returned by upload_attachment
+            draft_parts: Part IDs of the draft to attach (its attachments and inline images)
+            in_reply_to: Message-ID of the message replied to (In-Reply-To header)
 
         Returns:
             Information about the sent message
@@ -457,6 +473,10 @@ class ZimbraClient:
             params["m"]["attach"] = {"m": {"id": attach_msg_id}}
         if attachment_ids:
             params["m"].setdefault("attach", {})["aid"] = ",".join(attachment_ids)
+        if draft_id and draft_parts:
+            params["m"].setdefault("attach", {})["mp"] = [{"mid": draft_id, "part": p} for p in draft_parts]
+        if in_reply_to:
+            params["m"]["irt"] = in_reply_to
         if draft_id:
             params["m"]["did"] = draft_id
         return self.request("SendMsgRequest", "urn:zimbraMail", params)

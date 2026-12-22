@@ -63,8 +63,9 @@ uv run pytest
 
 ## Commits and pull requests
 
-- Branch from `develop` and target `develop`. Rebase on the latest `develop` before opening the
-  pull request so it merges without conflicts.
+- `main` is the only long-lived branch. Small fixes are committed directly to `main`; larger
+  changes go through a short-lived branch and a pull request targeting `main`, rebased on the
+  latest `main` so it merges without conflicts. Delete the branch once it is merged.
 - Conventional Commits in English: `feat:`, `fix:`, `refactor:`, `test:`, `docs:`, with an
   optional scope (`feat(emails): ...`). Keep the subject line short enough not to be truncated.
 - No `Co-Authored-By` trailer, including the one added by AI assistants.

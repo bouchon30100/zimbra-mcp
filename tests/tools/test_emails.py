@@ -10,7 +10,7 @@ from mcp.server.fastmcp import FastMCP
 
 from tests.conftest import capture_tools
 from zimbra_mcp.config import ZimbraConfig
-from zimbra_mcp.errors import ZimbraOperationError
+from zimbra_mcp.errors import ZimbraNotFoundError, ZimbraOperationError
 from zimbra_mcp.tools.emails import (
     Attachment,
     ChatFile,
@@ -958,9 +958,174 @@ class TestSendEmailToolRegistration:
 
         tools["send_email"](to=["bob@test.com"], subject="Test", body_html="<p>Hello <b>Bob</b></p>")
 
-        args, kwargs = connected_client.send_message.call_args
-        assert "Hello" in args[2] and "<" not in args[2]
+        kwargs = connected_client.send_message.call_args.kwargs
+        assert "Hello" in kwargs["body"] and "<" not in kwargs["body"]
         assert kwargs["body_html"] == "<p>Hello <b>Bob</b></p>"
+
+
+_FORWARD_DRAFT = {
+    "m": {
+        "id": "337654",
+        "f": "sd",
+        "su": "Fwd: Report",
+        "origid": "300",
+        "rt": "w",
+        "e": [
+            {"t": "f", "a": "test@example.com"},
+            {"t": "t", "a": "bob@test.com", "d": "Bob"},
+            {"t": "c", "a": "carol@test.com"},
+        ],
+        "mp": {
+            "ct": "multipart/mixed",
+            "part": "TEXT",
+            "mp": [
+                {
+                    "ct": "multipart/alternative",
+                    "part": "1",
+                    "mp": [
+                        {"ct": "text/plain", "part": "1.1", "content": "FYI\n\n----- Forwarded message -----\nReport text"},
+                        {"ct": "text/html", "part": "1.2", "content": "<p>FYI</p><blockquote>Report text</blockquote>"},
+                    ],
+                },
+                {"ct": "application/pdf", "part": "2", "cd": "attachment", "filename": "report.pdf"},
+                {"ct": "image/png", "part": "3", "ci": "<logo@zimbra>"},
+            ],
+        },
+    }
+}
+
+
+def _draft_response(draft=None, **fields):
+    msg = dict((draft or _FORWARD_DRAFT)["m"], **fields)
+    return {"m": msg}
+
+
+class TestSendDraft:
+    @pytest.fixture
+    def tools(self, connected_client):
+        cfg = ZimbraConfig(url="https://z.test", user="u", password="***", enable_send=True)
+        connected_client.send_message = MagicMock(return_value={"m": {"id": "337655"}})
+        connected_client.get_draft = MagicMock(return_value=_draft_response())
+        return capture_tools(register_email_tools, connected_client, cfg)
+
+    def test_sends_the_draft_content(self, tools, connected_client):
+        result = tools["send_email"](draft_id="337654", to=["bob@test.com"], subject="Fwd: Report")
+
+        connected_client.get_draft.assert_called_once_with("337654")
+        kwargs = connected_client.send_message.call_args.kwargs
+        assert kwargs["body"].startswith("FYI") and "Report text" in kwargs["body"]
+        assert kwargs["body_html"] == "<p>FYI</p><blockquote>Report text</blockquote>"
+        assert kwargs["draft_id"] == "337654"
+        assert kwargs["draft_parts"] == ["2", "3"]
+        assert kwargs["orig_msg_id"] == "300"
+        assert kwargs["reply_type"] == "w"
+        assert kwargs["attach_msg_id"] is None
+        assert result["success"] is True
+        assert result["message_id"] == "337655"
+        assert result["body_preview"].startswith("FYI")
+
+    def test_recipients_and_subject_default_to_the_draft(self, tools, connected_client):
+        result = tools["send_email"](draft_id="337654")
+
+        kwargs = connected_client.send_message.call_args.kwargs
+        assert kwargs["to"] == ["bob@test.com"]
+        assert kwargs["cc"] == ["carol@test.com"]
+        assert kwargs["bcc"] is None
+        assert kwargs["subject"] == "Fwd: Report"
+        assert result["to"] == ["bob@test.com"]
+
+    def test_given_recipients_and_subject_win(self, tools, connected_client):
+        tools["send_email"](draft_id="337654", to=["dan@test.com"], cc=[], subject="Other")
+
+        kwargs = connected_client.send_message.call_args.kwargs
+        assert kwargs["to"] == ["dan@test.com"]
+        assert kwargs["cc"] == []
+        assert kwargs["subject"] == "Other"
+
+    def test_new_body_replaces_the_draft_text_and_keeps_its_attachments(self, tools, connected_client):
+        tools["send_email"](draft_id="337654", body="New text")
+
+        kwargs = connected_client.send_message.call_args.kwargs
+        assert kwargs["body"] == "New text"
+        assert kwargs["body_html"] is None
+        assert kwargs["draft_parts"] == ["2", "3"]
+
+    def test_plain_text_is_generated_from_html_only_draft(self, tools, connected_client):
+        connected_client.get_draft.return_value = _draft_response(
+            mp={"ct": "text/html", "part": "1", "content": "<p>Hello <b>Bob</b></p>"},
+        )
+
+        tools["send_email"](draft_id="337654")
+
+        kwargs = connected_client.send_message.call_args.kwargs
+        assert "Hello" in kwargs["body"] and "<" not in kwargs["body"]
+        assert kwargs["body_html"] == "<p>Hello <b>Bob</b></p>"
+        assert kwargs["draft_parts"] is None
+
+    def test_empty_draft_is_not_sent(self, tools, connected_client):
+        connected_client.get_draft.return_value = _draft_response(
+            mp={"ct": "text/plain", "part": "1", "content": "  "},
+        )
+
+        result = tools["send_email"](draft_id="337654")
+
+        assert result["success"] is False
+        assert "no content" in result["error"]
+        connected_client.send_message.assert_not_called()
+
+    def test_unreadable_draft_is_not_sent(self, tools, connected_client):
+        connected_client.get_draft.side_effect = ZimbraNotFoundError("no such message: 337654")
+
+        result = tools["send_email"](draft_id="337654", to=["bob@test.com"], subject="S")
+
+        assert result["success"] is False
+        assert "could not be read" in result["error"]
+        connected_client.send_message.assert_not_called()
+
+    def test_message_that_is_not_a_draft_is_not_sent(self, tools, connected_client):
+        connected_client.get_draft.return_value = _draft_response(f="s")
+
+        result = tools["send_email"](draft_id="337654")
+
+        assert result["success"] is False
+        assert "not a draft" in result["error"]
+        connected_client.send_message.assert_not_called()
+
+    def test_to_is_still_required_without_draft(self, tools, connected_client):
+        result = tools["send_email"](subject="S", body="B")
+
+        assert result["success"] is False
+        assert "to is required" in result["error"]
+        connected_client.send_message.assert_not_called()
+
+    def test_subject_is_still_required_without_draft(self, tools, connected_client):
+        result = tools["send_email"](to=["bob@test.com"], body="B")
+
+        assert result["success"] is False
+        assert "subject is required" in result["error"]
+
+    def test_with_attachments_keeps_the_draft_and_adds_files(self, tools, connected_client):
+        connected_client.upload_attachment = MagicMock(return_value="aid-1")
+
+        result = tools["send_email_with_attachments"](
+            draft_id="337654", attachments=[_attachment(filename="extra.txt")],
+        )
+
+        kwargs = connected_client.send_message.call_args.kwargs
+        assert kwargs["body"].startswith("FYI")
+        assert kwargs["draft_parts"] == ["2", "3"]
+        assert kwargs["attachment_ids"] == ["aid-1"]
+        assert result["success"] is True
+
+    def test_with_attachments_does_not_upload_when_the_draft_is_empty(self, tools, connected_client):
+        connected_client.get_draft.return_value = _draft_response(mp={"ct": "text/plain", "part": "1", "content": ""})
+        connected_client.upload_attachment = MagicMock(return_value="aid-1")
+
+        result = tools["send_email_with_attachments"](draft_id="337654", attachments=[_attachment()])
+
+        assert result["success"] is False
+        connected_client.upload_attachment.assert_not_called()
+        connected_client.send_message.assert_not_called()
 
 
 def _attachment(data=b"data", **kwargs):

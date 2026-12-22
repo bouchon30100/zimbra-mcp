@@ -425,6 +425,39 @@ class TestSendMessage:
         )
         params = _get_request_params(connected_client)
         assert params["m"]["did"] == "50"
+        assert "attach" not in params["m"]
+
+    def test_send_with_draft_parts(self, connected_client):
+        resp = _make_ok_response("SendMsgResponse", {"m": {"id": "101"}})
+        _setup_response(connected_client, resp)
+
+        connected_client.send_message(
+            to=["bob@test.com"], subject="Hi", body="Hello", draft_id="50",
+            draft_parts=["2", "3"], attachment_ids=["aid-1"], in_reply_to="<orig@test>",
+        )
+        params = _get_request_params(connected_client)
+        assert params["m"]["attach"] == {
+            "aid": "aid-1",
+            "mp": [{"mid": "50", "part": "2"}, {"mid": "50", "part": "3"}],
+        }
+        assert params["m"]["irt"] == "<orig@test>"
+        assert params["m"]["did"] == "50"
+
+    def test_draft_parts_need_a_draft_id(self, connected_client):
+        resp = _make_ok_response("SendMsgResponse", {"m": {"id": "101"}})
+        _setup_response(connected_client, resp)
+
+        connected_client.send_message(to=["bob@test.com"], subject="Hi", body="Hello", draft_parts=["2"])
+        params = _get_request_params(connected_client)
+        assert "attach" not in params["m"]
+
+    def test_get_draft_keeps_image_sources(self, connected_client):
+        resp = _make_ok_response("GetMsgResponse", {"m": {"id": "50"}})
+        _setup_response(connected_client, resp)
+
+        connected_client.get_draft("50")
+        params = _get_request_params(connected_client)
+        assert params == {"m": {"id": "50", "html": 1, "neuter": 0}}
 
     def test_send_reply(self, connected_client):
         resp = _make_ok_response("SendMsgResponse", {"m": {"id": "102"}})
